@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#14112b">
+<title>BLF Ticket Scanner</title>
+<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #14112b; color: #fff; font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  .hidden { display: none !important; }
+
+  /* Login */
+  #login { min-height: 100%; display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 32px 24px; text-align: center; gap: 14px; }
+  #login h1 { margin: 0; font-size: 30px; }
+  #login p.sub { margin: 0 0 18px; color: #b9b3d9; }
+  input { width: 100%; max-width: 340px; padding: 16px; font-size: 18px; border-radius: 12px; border: 1px solid #4a4380; background: #1f1a3d; color: #fff; text-align: center; outline: none; }
+  input:focus { border-color: #8b7cf6; }
+  button { padding: 16px 22px; font-size: 18px; font-weight: 600; border: 0; border-radius: 12px; background: #6c5ce7; color: #fff; cursor: pointer; }
+  button:disabled { opacity: .6; }
+  #loginBtn { width: 100%; max-width: 340px; }
+  .err { color: #ff7b7b; min-height: 22px; margin: 0; }
+
+  /* Scanner */
+  #app { min-height: 100%; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; background: #1f1a3d; gap: 10px; }
+  header .title { font-weight: 700; }
+  header .count { background: #27ae60; padding: 6px 12px; border-radius: 999px; font-size: 14px; font-weight: 600; }
+  header button { padding: 8px 12px; font-size: 14px; background: #3a3366; }
+  #reader { width: 100%; max-width: 520px; margin: 16px auto 0; border-radius: 16px; overflow: hidden; }
+  #reader video { border-radius: 16px; }
+  .hint { text-align: center; color: #b9b3d9; margin: 12px 16px 0; }
+  #camErr { text-align: center; color: #ff7b7b; margin: 16px; }
+  #manual { display: flex; gap: 8px; padding: 16px; max-width: 520px; width: 100%; margin: auto auto 0; }
+  #manual input { max-width: none; text-transform: uppercase; text-align: left; font-size: 16px; padding: 14px; }
+  #manual button { white-space: nowrap; }
+
+  /* Result overlay */
+  #result { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; padding: 24px; cursor: pointer; z-index: 10; }
+  #result.valid   { background: #27ae60; }
+  #result.used    { background: #e67e22; }
+  #result.invalid { background: #c0392b; }
+  #result.error   { background: #555; }
+  #result.loading { background: #14112be6; }
+  #rIcon { font-size: 110px; line-height: 1; margin-bottom: 16px; }
+  #rTitle { font-size: 40px; font-weight: 800; margin-bottom: 12px; }
+  #rSub { font-size: 26px; line-height: 1.35; }
+  #rTap { margin-top: 40px; font-size: 16px; opacity: .85; }
+</style>
+</head>
+<body>
+
+<!-- 1. Staff login (once per phone) -->
+<div id="login">
+  <h1>🎟️ Ticket Scanner</h1>
+  <p class="sub">Renaissance Christmas · 16 Dec 2026</p>
+  <input id="pin" type="password" placeholder="Staff PIN" autocomplete="current-password">
+  <button id="loginBtn">Start scanning</button>
+  <p id="loginErr" class="err"></p>
+</div>
+
+<!-- 2. Scanner -->
+<div id="app" class="hidden">
+  <header>
+    <span class="title">Scanner</span>
+    <span class="count" id="count">0 checked in</span>
+    <button id="logoutBtn">Log out</button>
+  </header>
+  <div id="reader"></div>
+  <p class="hint">Point the camera at the guest's QR code</p>
+  <p id="camErr" class="hidden"></p>
+  <form id="manual">
+    <input id="manualId" placeholder="Or type ticket ID" autocapitalize="characters" autocomplete="off">
+    <button type="submit">Check</button>
+  </form>
+</div>
+
+<!-- 3. Result -->
+<div id="result" class="hidden">
+  <div id="rIcon"></div>
+  <div id="rTitle"></div>
+  <div id="rSub"></div>
+  <div id="rTap">Tap anywhere to scan the next ticket</div>
+</div>
+
+<script>
+// ===== CONFIG =====
+const API = 'https://betterlifefoundation.app.n8n.cloud/webhook/scan';
+
+// ===== STATE =====
+const $ = id => document.getElementById(id);
+let pin = '';
+let scanner = null;
+let busy = false;
+let lastId = '', lastTime = 0;
+let count = 0;
+let audioCtx = null;
+let autoClose = null;
+
+function store(key, val) { try { val === null ? localStorage.removeItem(key) : localStorage.setItem(key, val); } catch (e) {} }
+function load(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
+
+// ===== API =====
+async function check(id) {
+  const url = `${API}?t=${encodeURIComponent(id)}&key=${encodeURIComponent(pin)}`;
+  const res = await fetch(url, { method: 'GET', cache: 'no-store' });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+function extractId(text) {
+  text = String(text || '').trim();
+  try { return (new URL(text).searchParams.get('t') || '').trim().toUpperCase(); }
+  catch (e) { return text.toUpperCase(); }
+}
+
+// ===== LOGIN =====
+async function login() {
+  const entered = $('pin').value.trim();
+  if (!entered) { $('loginErr').textContent = 'Enter the staff PIN'; return; }
+  unlockAudio();
+  $('loginBtn').disabled = true;
+  $('loginErr').textContent = 'Checking…';
+  pin = entered;
+  try {
+    const d = await check('PINCHECK');
+    if (d.status === 'denied') { $('loginErr').textContent = 'Wrong PIN'; pin = ''; }
+    else { store('blf_pin', pin); $('loginErr').textContent = ''; startApp(); }
+  } catch (e) {
+    $('loginErr').textContent = 'Cannot reach the server. Check internet.';
+    pin = '';
+  }
+  $('loginBtn').disabled = false;
+}
+
+function logout() {
+  store('blf_pin', null);
+  pin = '';
+  if (scanner) { scanner.stop().catch(() => {}); scanner = null; }
+  $('app').classList.add('hidden');
+  $('login').classList.remove('hidden');
+  $('pin').value = '';
+}
+
+// ===== SCANNER =====
+function startApp() {
+  $('login').classList.add('hidden');
+  $('app').classList.remove('hidden');
+  count = parseInt(load('blf_count') || '0', 10) || 0;
+  updateCount();
+  scanner = new Html5Qrcode('reader');
+  scanner.start(
+    { facingMode: 'environment' },
+    { fps: 10, qrbox: (w, h) => { const s = Math.floor(Math.min(w, h) * 0.7); return { width: s, height: s }; } },
+    onScan,
+    () => {}
+  ).catch(err => {
+    $('camErr').textContent = 'Camera not available. Allow camera access in the browser settings, or type the ticket ID below.';
+    $('camErr').classList.remove('hidden');
+  });
+}
+
+function onScan(text) {
+  if (busy) return;
+  const id = extractId(text);
+  if (!id) return;
+  if (id === lastId && Date.now() - lastTime < 5000) return; // ignore the same QR held in front of the camera
+  lastId = id; lastTime = Date.now();
+  handle(id);
+}
+
+async function handle(id) {
+  busy = true;
+  try { scanner && scanner.pause(true); } catch (e) {}
+  showResult('loading');
+  try {
+    const d = await check(id);
+    if (d.status === 'denied') { hideResult(); logout(); $('loginErr').textContent = 'PIN changed. Please log in again.'; return; }
+    showResult(d.status, d, id);
+  } catch (e) {
+    showResult('error', {}, id);
+  }
+}
+
+// ===== RESULT SCREEN =====
+function showResult(status, d = {}, id = '') {
+  const r = $('result');
+  r.className = status;
+  clearTimeout(autoClose);
+  const name = d.name ? escapeHtml(d.name) : '';
+  const views = {
+    loading: ['⏳', 'Checking…', ''],
+    valid:   ['✅', 'VALID', name || 'Welcome!'],
+    used:    ['⚠️', 'ALREADY USED', `${name}${d.checkedIn ? '<br>Checked in at ' + escapeHtml(d.checkedIn) : ''}`],
+    invalid: ['❌', 'INVALID TICKET', `Not on the guest list<br><small>${escapeHtml(id)}</small>`],
+    error:   ['📶', 'NO CONNECTION', 'Could not check the ticket.<br>Tap and scan again.'],
+  };
+  const [icon, title, sub] = views[status] || views.error;
+  $('rIcon').textContent = icon;
+  $('rTitle').textContent = title;
+  $('rSub').innerHTML = sub;
+  $('rTap').classList.toggle('hidden', status === 'loading');
+
+  if (status === 'valid') {
+    count++; store('blf_count', String(count)); updateCount();
+    beep(880, 0.15); vibrate(150);
+    autoClose = setTimeout(hideResult, 2500);
+  } else if (status === 'used' || status === 'invalid') {
+    beep(220, 0.4); vibrate([200, 100, 200]);
+  }
+}
+
+function hideResult() {
+  clearTimeout(autoClose);
+  $('result').className = 'hidden';
+  busy = false;
+  try { scanner && scanner.resume(); } catch (e) {}
+}
+
+function updateCount() { $('count').textContent = `${count} checked in`; }
+
+// ===== FEEDBACK =====
+function unlockAudio() {
+  try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) {}
+}
+function beep(freq, dur) {
+  try {
+    if (!audioCtx) return;
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = freq; o.connect(g); g.connect(audioCtx.destination);
+    g.gain.setValueAtTime(0.3, audioCtx.currentTime);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) {}
+}
+function vibrate(p) { try { navigator.vibrate && navigator.vibrate(p); } catch (e) {} }
+function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+// ===== EVENTS =====
+$('loginBtn').addEventListener('click', login);
+$('pin').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
+$('logoutBtn').addEventListener('click', () => { if (confirm('Log out of the scanner?')) logout(); });
+$('result').addEventListener('click', () => { if (!$('result').classList.contains('loading')) hideResult(); });
+$('manual').addEventListener('submit', e => {
+  e.preventDefault();
+  const id = extractId($('manualId').value);
+  if (!id || busy) return;
+  $('manualId').value = '';
+  unlockAudio();
+  handle(id);
+});
+
+// Auto-login if this phone already has the PIN saved
+const saved = load('blf_pin');
+if (saved) { pin = saved; startApp(); }
+</script>
+</body>
+</html>
